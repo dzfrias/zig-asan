@@ -1901,6 +1901,7 @@ extern "c" fn strncpy(dst: ?*c_char, src: ?*const c_char, count: usize) ?*c_char
 extern "c" fn strlen(str: ?*const c_char) usize;
 extern "c" fn strcmp(lhs: ?*const c_char, rhs: ?*const c_char) c_int;
 extern "c" fn strdup(str: ?*const c_char) ?*c_char;
+extern "c" fn strcat(s1: ?*c_char, s2: ?*const c_char) ?*c_char;
 
 fn setErrno(e: std.c.E) void {
     std.c._errno().* = @intFromEnum(e);
@@ -2172,6 +2173,24 @@ fn asanStrdup(str: ?*const c_char) callconv(.c) ?*c_char {
     };
     @memcpy(dst, src);
     return @ptrCast(dst.ptr);
+}
+
+fn asanStrcat(s1: ?*c_char, s2: ?*const c_char) callconv(.c) ?*c_char {
+    if (!is_init.load(.acquire)) {
+        @branchHint(.unlikely);
+        return strcat(s1, s2);
+    }
+    const s1_non_null = s1 orelse panicExtra(@returnAddress(), "received null pointer for strcat s1", .{});
+    const s2_non_null = s2 orelse panicExtra(@returnAddress(), "received null pointer for strcat s2", .{});
+    const lhs = instance.cstring(@ptrCast(s1_non_null)) orelse panicExtra(@returnAddress(), "no null byte found for strcat s1", .{});
+    const rhs = instance.cstring(@ptrCast(s2_non_null)) orelse panicExtra(@returnAddress(), "no null byte found for strcat s2", .{});
+    if (@intFromPtr(lhs.ptr) + lhs.len > @intFromPtr(rhs.ptr) and @intFromPtr(rhs.ptr) + rhs.len > @intFromPtr(lhs.ptr)) {
+        panicExtra(@returnAddress(), "strcat regions overlap", .{});
+    }
+    if (instance.memoryIsPoisoned(lhs.ptr[0 .. lhs.len - 1 + rhs.len]) != null) {
+        reportBadAccess(@intFromPtr(lhs.ptr), lhs.len - 1 + rhs.len, .write, @returnAddress());
+    }
+    return strcat(s1, s2);
 }
 
 fn asanMallocSize(ptr: ?*const anyopaque) callconv(.c) usize {
@@ -2664,6 +2683,7 @@ comptime {
         interceptSymbol(&strlen, &asanStrlen, "strlen");
         interceptSymbol(&strcmp, &asanStrcmp, "strcmp");
         interceptSymbol(&strdup, &asanStrdup, "strdup");
+        interceptSymbol(&strcat, &asanStrcat, "strcat");
 
         // Darwin zone APIs
         interceptSymbol(&darwin.malloc_create_zone, &darwin.asanMallocCreateZone, "malloc_create_zone");
