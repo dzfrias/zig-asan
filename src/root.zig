@@ -37,20 +37,14 @@
 ///   use globals from other modules at all. Stronger version of check_initialization_order.
 const std = @import("std");
 const builtin = @import("builtin");
-const native_os = builtin.os.tag;
+const c = @import("c");
+const native_os = builtin.target.os.tag;
 const mem = std.mem;
 const heap = std.heap;
 const assert = std.debug.assert;
 const panic = std.debug.panic;
 const panicExtra = std.debug.panicExtra;
 const StackTrace = std.debug.StackTrace;
-const c = @cImport({
-    // TODO: this should be provided by the Zig compiler in `macho`
-    @cInclude("mach-o/getsect.h");
-    // TODO: this should be in std.c
-    @cInclude("pthread.h");
-    @cInclude("malloc/malloc.h");
-});
 
 const Sanitizer = struct {
     shadow: ShadowMemory,
@@ -269,6 +263,7 @@ const Sanitizer = struct {
             fake_stack_gc = false;
         }
         const frame = (fake_stack.allocFrame(class, fa) catch return null) orelse return null;
+        self.setPoisoned(frame.data, .stack_redzone_right);
         self.setUnpoisoned(frame.data[0..size]);
         self.initTsdDtor() catch {};
         return frame.data.ptr;
@@ -316,7 +311,7 @@ const Sanitizer = struct {
         const shadow_addr = self.shadow.toShadowAddress(addr);
         const shadow_ptr: *const PoisonValue = @ptrFromInt(shadow_addr);
         const shadow_value = shadow_ptr.*;
-        const value: i8 = @bitCast(@intFromEnum(shadow_value));
+        const value: i8 = @bitCast(@backingInt(shadow_value));
         if (value != 0) {
             const last_accessed_byte = addr % 8;
             return last_accessed_byte >= value;
@@ -344,7 +339,7 @@ const Sanitizer = struct {
         // Unpoison bytes of main memory (in multiple of 8)
         @memset(shadow_mem[0 .. shadow_mem.len - 1], .ok);
         // Set the tail to be partially poisoned
-        shadow_mem[shadow_mem.len - 1] = @enumFromInt(@as(u8, @intCast(remainder)));
+        shadow_mem[shadow_mem.len - 1] = @fromBackingInt(@intCast(@as(u8, @intCast(remainder))));
     }
 
     pub fn setPoisoned(self: *Sanitizer, memory: []align(8) const u8, poison: PoisonType) void {
@@ -447,7 +442,7 @@ const ShadowMemory = struct {
         const addr = @intFromPtr(memory.ptr);
         const shadow_addr = self.toShadowAddress(addr);
         // Every eight bytes of main memory is one byte of shadow memory
-        const range = std.math.divCeil(usize, memory.len, 8) catch unreachable;
+        const range = @divCeil(memory.len, 8);
         const shadow_ptr: [*]PoisonValue = @ptrFromInt(shadow_addr);
         return shadow_ptr[0..range];
     }
@@ -508,11 +503,12 @@ const AllocHeader = struct {
             return null;
         }
         const header: *AllocHeader = @ptrCast(@alignCast(ptr - 16));
+        // Check that the user alignment matches the user pointer
         if (!header.packed_data.user_alignment.check(@intFromPtr(ptr))) {
             return null;
         }
-        // It is legal to do an intFromEnum on an invalid enum value
-        if (@intFromEnum(header.state.raw) > 1) {
+        // TODO: is it legal to do @backingInt on an undefined enum value?
+        if (@backingInt(header.state.raw) > 1) {
             return null;
         }
         const min_alloc_header: AllocHeader = comptime .init(.@"1", 1, undefined);
@@ -602,31 +598,31 @@ const PoisonValue = enum(u8) {
     _,
 
     pub fn isPartialPoison(value: PoisonValue) bool {
-        return @as(i8, @bitCast(@intFromEnum(value))) > 0;
+        return @as(i8, @bitCast(@backingInt(value))) > 0;
     }
 
     pub fn isFullPoison(value: PoisonValue) bool {
-        return @as(i8, @bitCast(@intFromEnum(value))) < 0;
+        return @as(i8, @bitCast(@backingInt(value))) < 0;
     }
 
     pub fn poison(poison_type: PoisonType) PoisonValue {
-        return @enumFromInt(@intFromEnum(poison_type));
+        return @fromBackingInt(@intCast(@backingInt(poison_type)));
     }
 };
 
 /// `PoisonValue` but restricted to only full-poison fields.
 const PoisonType = blk: {
-    const fields = std.meta.fields(PoisonValue);
-    var field_names: [fields.len][]const u8 = undefined;
-    var field_values: [fields.len]u8 = undefined;
+    const info = @typeInfo(PoisonValue).@"enum";
+    var field_names: [info.field_values.len][]const u8 = undefined;
+    var field_values: [info.field_values.len]u8 = undefined;
     var i = 0;
-    for (fields) |field| {
+    for (info.field_names, info.field_values) |field_name, field_value| {
         // Leading bit indicates that if is a full poison
-        if ((field.value & 0x80) == 0) {
+        if ((field_value & 0x80) == 0) {
             continue;
         }
-        field_names[i] = field.name;
-        field_values[i] = field.value;
+        field_names[i] = field_name;
+        field_values[i] = field_value;
         i += 1;
     }
     break :blk @Enum(u8, .nonexhaustive, field_names[0..i], field_values[0..i]);
@@ -824,11 +820,11 @@ const FakeStack = struct {
         @"11" = 11,
 
         const min_size_log2 = 6;
-        const max_size_log2 = min_size_log2 + (std.meta.fields(SizeClass).len - 1);
+        const max_size_log2 = min_size_log2 + (@typeInfo(SizeClass).@"enum".field_values.len - 1);
 
         /// Return size in bytes of this size class
         pub inline fn size(class: SizeClass) usize {
-            return @as(usize, 1) << (@as(u6, @intFromEnum(class)) + min_size_log2);
+            return @as(usize, 1) << (@as(u6, @backingInt(class)) + min_size_log2);
         }
     };
 
@@ -841,9 +837,9 @@ const FakeStack = struct {
         const frame_size = class.size();
         comptime assert(frame_size % 8 == 0);
         // Aligned because stack_size is a multiple of 8
-        const size_class_region_start = self.stack_size * @intFromEnum(class);
+        const size_class_region_start = self.stack_size * @backingInt(class);
         const size_class_region: []align(8) u8 = @alignCast(self.region[size_class_region_start .. size_class_region_start + self.stack_size]);
-        const flags_class_start = self.countFramesCumulative(@intFromEnum(class));
+        const flags_class_start = self.countFramesCumulative(@backingInt(class));
         const flags_class = self.flags[flags_class_start .. flags_class_start + self.stack_size / frame_size];
 
         // Find first unused stack frame. There could be a different scheme for finding unused frames that
@@ -887,8 +883,9 @@ const FakeStack = struct {
         const top = stack_bounds.bottom + stack_bounds.size;
         // Frame address should be within stack bounds
         assert(fa >= stack_bounds.bottom and fa < top);
-        inline for (0..std.meta.fields(SizeClass).len) |i| {
-            const class: SizeClass = @enumFromInt(i);
+        const info = @typeInfo(SizeClass).@"enum";
+        inline for (0..info.field_values.len) |i| {
+            const class: SizeClass = @fromBackingInt(@intCast(i));
             const frame_size = class.size();
             const flags_start = self.countFramesCumulative(i);
             const flags = self.flags[flags_start .. flags_start + self.stack_size / frame_size];
@@ -913,18 +910,19 @@ const FakeStack = struct {
     pub fn sizeClassOfFrame(self: *FakeStack, frame_ptr: [*]align(8) u8) ?SizeClass {
         const normalized = frame_ptr - self.region.ptr;
         const class = normalized / self.stack_size;
-        if (class >= std.meta.fields(SizeClass).len) {
+        const info = @typeInfo(SizeClass).@"enum";
+        if (class >= info.field_values.len) {
             return null;
         }
-        return @enumFromInt(class);
+        return @fromBackingInt(@intCast(class));
     }
 
     fn allocateStacks(self: *FakeStack) mem.Allocator.Error!void {
-        const region_len = self.stack_size * std.meta.fieldNames(SizeClass).len;
+        const region_len = self.stack_size * @typeInfo(SizeClass).@"enum".field_values.len;
         const region = heap.PageAllocator.map(region_len, .@"1") orelse return error.OutOfMemory;
         self.region = @alignCast(region[0..region_len]);
         // Get total number of frames across all size classes; one flag per frame
-        const flags_len = self.countFramesCumulative(std.meta.fieldNames(SizeClass).len + 1);
+        const flags_len = self.countFramesCumulative(@typeInfo(SizeClass).@"enum".field_values.len + 1);
         // We use the raw page allocator map call because page_allocator will set the page to
         // undefined. Pages should be zeroed by default, and we rely on that behavior.
         const flags = heap.PageAllocator.map(flags_len, .fromByteUnits(heap.pageSize())) orelse return error.OutOfMemory;
@@ -1904,7 +1902,7 @@ extern "c" fn strdup(str: ?*const c_char) ?*c_char;
 extern "c" fn strcat(s1: ?*c_char, s2: ?*const c_char) ?*c_char;
 
 fn setErrno(e: std.c.E) void {
-    std.c._errno().* = @intFromEnum(e);
+    std.c._errno().* = @backingInt(e);
 }
 
 fn asanMalloc(size: usize) callconv(.c) ?*anyopaque {
@@ -2039,10 +2037,10 @@ fn asanPosixMemalign(memptr: ?*(?*anyopaque), alignment_bytes: usize, size: usiz
         asanInit();
     }
     if (!std.math.isPowerOfTwo(alignment_bytes) or alignment_bytes < @sizeOf(usize)) {
-        return @intFromEnum(std.c.E.INVAL);
+        return @backingInt(std.c.E.INVAL);
     }
     const non_null = memptr orelse @panic("passed NULL to posix_memalign");
-    const alloc = instance.allocate(size, .fromByteUnits(alignment_bytes), @returnAddress()) catch return @intFromEnum(std.c.E.NOMEM);
+    const alloc = instance.allocate(size, .fromByteUnits(alignment_bytes), @returnAddress()) catch return @backingInt(std.c.E.NOMEM);
     non_null.* = alloc.ptr;
     return 0;
 }
@@ -2343,7 +2341,7 @@ const darwin = struct {
         reader: ?*const c.memory_reader_t,
         recorder: ?*const c.vm_range_recorder_t,
     ) callconv(.c) c.kern_return_t {
-        // We have no implementation forthis
+        // We have no implementation for this
         _ = task;
         _ = ptr;
         _ = type_mask;
@@ -2475,8 +2473,7 @@ const darwin = struct {
         }
         // We're going to have to free this name later
         const new_name: ?[:0]const u8 = if (name) |s|
-            // TODO: this is deprecated in Zig master
-            std.fmt.allocPrintSentinel(instance.backing, "asan-{s}", .{mem.span(s)}, 0) catch name
+            instance.backing.printSentinel("asan-{s}", .{mem.span(s)}, 0) catch name
         else
             null;
         malloc_set_zone_name(zone, new_name);
@@ -2873,7 +2870,7 @@ test "fake stack" {
     const frame_addr = @intFromPtr(frame);
     // Right redzone
     try std.testing.expect(sanitizer.addressIsPoisoned(frame_addr + 10));
-    try std.testing.expect(sanitizer.addressIsPoisoned(frame_addr + 18));
+    try std.testing.expect(sanitizer.addressIsPoisoned(frame_addr + 30));
     const saved_flag: **FakeFrame.Flag = .saved(frame[0..FakeStack.SizeClass.@"1".size()]);
     // The runtime should set the flag when the frame is being used
     try std.testing.expectEqual(.in_use, saved_flag.*.*);
