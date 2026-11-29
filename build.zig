@@ -24,7 +24,10 @@ pub fn build(b: *std.Build) void {
 
     const translate_c = b.dependency("translate_c", .{});
     const translator: Translator = .init(translate_c, .{
-        .c_source_file = b.path("src/c.h"),
+        .c_source_file = if (target.result.os.tag.isDarwin())
+            b.path("src/c/darwin.h")
+        else
+            b.path("src/c/linux.h"),
         .target = target,
         .optimize = optimize,
     });
