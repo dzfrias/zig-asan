@@ -1430,7 +1430,7 @@ fn reportBadAccess(addr: usize, n: usize, op: FailedOperation, ra: usize) noretu
                 const stderr = std.debug.lockStderr(&.{}).terminal();
                 defer std.debug.unlockStderr();
                 stderr.writer.print("{s} on {s} of size {} at 0x{x}\n", .{ kind, op.name(), n, addr }) catch {};
-                for (all_globals.items[0..max_globals_to_report]) |global| {
+                for (all_globals.items[0..@min(all_globals.items.len, max_globals_to_report)]) |global| {
                     const name: [:0]const u8 = @ptrCast(mem.span(global.name));
                     const desc: AccessDescription = .fromAccess(addr, n, global.start, global.size);
                     stderr.writer.print("-> access is {} {s} {s} global '{s}' at 0x{x}\n", .{
