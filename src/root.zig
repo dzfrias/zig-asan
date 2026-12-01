@@ -35,6 +35,8 @@
 ///   initialized in a defined way. Note that LLVM ASan defaults this option to false.
 /// - strict_init_order (default false): set to make sure that dynamically initialized globals cannot
 ///   use globals from other modules at all. Stronger version of check_initialization_order.
+/// - use_madv_dontdump (Linux, default true): set to use madvise with DONTDUMP advice on shadow
+///   memory.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("c");
@@ -76,6 +78,8 @@ const Sanitizer = struct {
         stack_trace_max: usize = 8,
         check_global_init_order: bool = true,
         strict_global_init_order: bool = false,
+        // Only Linux has this madvise option
+        use_madv_dontdump: if (native_os == .linux) bool else void = if (native_os == .linux) true else {},
     };
 
     pub fn init(
@@ -174,7 +178,7 @@ const Sanitizer = struct {
 
     pub fn calloc(self: *Sanitizer, nmemb: usize, size: usize, alignment: mem.Alignment, ra: usize) mem.Allocator.Error![]u8 {
         const buf = try self.allocate(nmemb * size, alignment, ra);
-        @memset(buf, 0);
+        _ = real(.memset)(buf.ptr, 0, buf.len);
         return buf;
     }
 
@@ -191,7 +195,7 @@ const Sanitizer = struct {
         const copy_size = @min(new_size, user_alloc.len);
         // Even if this is quarantined memory, we can still copy it because an error will be
         // returned when we try to quarantine this heaer.
-        @memcpy(new[0..copy_size], user_alloc[0..copy_size]);
+        _ = real(.memcpy)(new.ptr, user_alloc.ptr, copy_size);
         try self.quarantine(header);
         return new;
     }
@@ -200,7 +204,7 @@ const Sanitizer = struct {
         _ = self;
         const shadow_mem_ptr: [*]u8 = @ptrFromInt(addr);
         const shadow_mem = shadow_mem_ptr[0..size];
-        @memset(shadow_mem, byte);
+        _ = real(.memset)(shadow_mem.ptr, byte, size);
     }
 
     pub const MemcpyError = error{ WriteToPoisoned, ReadFromPoisoned, RegionsOverlap };
@@ -214,7 +218,7 @@ const Sanitizer = struct {
         if (self.memoryIsPoisoned(src[0..size]) != null) {
             return error.ReadFromPoisoned;
         }
-        @memcpy(dst[0..size], src[0..size]);
+        _ = real(.memcpy)(dst, src, size);
     }
 
     pub const MemsetError = error{WriteToPoisoned};
@@ -222,7 +226,7 @@ const Sanitizer = struct {
         if (self.memoryIsPoisoned(dst[0..size]) != null) {
             return error.WriteToPoisoned;
         }
-        @memset(dst[0..size], byte);
+        _ = real(.memset)(dst, byte, size);
     }
 
     pub const MemmoveError = error{ WriteToPoisoned, ReadFromPoisoned };
@@ -233,7 +237,7 @@ const Sanitizer = struct {
         if (self.memoryIsPoisoned(src[0..size]) != null) {
             return error.ReadFromPoisoned;
         }
-        @memmove(dst[0..size], src[0..size]);
+        _ = real(.memmove)(dst, src, size);
     }
 
     pub fn cstring(self: *Sanitizer, src: [*]const u8) ?[]const u8 {
@@ -337,14 +341,14 @@ const Sanitizer = struct {
         const remainder = memory.len % 8;
         var shadow_mem = self.shadow.shadowMemory(memory);
         // Unpoison bytes of main memory (in multiple of 8)
-        @memset(shadow_mem[0 .. shadow_mem.len - 1], .ok);
+        _ = real(.memset)(shadow_mem.ptr, @backingInt(PoisonValue.ok), shadow_mem.len - 1);
         // Set the tail to be partially poisoned
         shadow_mem[shadow_mem.len - 1] = @fromBackingInt(@intCast(@as(u8, @intCast(remainder))));
     }
 
     pub fn setPoisoned(self: *Sanitizer, memory: []align(8) const u8, poison: PoisonType) void {
         const shadow_mem = self.shadow.shadowMemory(memory);
-        @memset(shadow_mem, .poison(poison));
+        _ = real(.memset)(shadow_mem.ptr, @backingInt(PoisonValue.poison(poison)), shadow_mem.len);
     }
 
     fn quarantine(self: *Sanitizer, header: *AllocHeader) FreeError!void {
@@ -1095,13 +1099,13 @@ var global_io: std.Io.Threaded = undefined;
 var shadow_address: usize = undefined;
 var detect_stack_uar: bool = undefined;
 
-fn reserveShadow(start: usize, end: usize) ![]align(heap.page_size_min) PoisonValue {
+fn reserveShadow(start: usize, end: usize, options: *const Sanitizer.Options) ![]align(heap.page_size_min) PoisonValue {
     assert(start % heap.pageSize() == 0);
     assert((end + 1) % heap.pageSize() == 0);
     const length = end - start + 1;
     const ptr: [*]align(heap.page_size_min) u8 = @ptrFromInt(start);
     // TODO: I'm pretty sure std.posix is deprecated?
-    return @ptrCast(try std.posix.mmap(
+    const region: []align(heap.page_size_min) PoisonValue = @ptrCast(try std.posix.mmap(
         ptr,
         length,
         .{ .READ = true, .WRITE = true },
@@ -1114,6 +1118,11 @@ fn reserveShadow(start: usize, end: usize) ![]align(heap.page_size_min) PoisonVa
         -1,
         0,
     ));
+    if (native_os == .linux and options.use_madv_dontdump) {
+        // Don't dump shadow memory. This can take a very long time on Linux
+        _ = std.c.madvise(region.ptr, region.len, std.c.MADV.DONTDUMP);
+    }
+    return region;
 }
 
 fn protectShadowGap(start: usize, end: usize) !void {
@@ -1157,9 +1166,12 @@ fn init(options: Sanitizer.Options) !void {
             return;
         }
     }
+    if (comptime native_os == .linux) {
+        linux.initializeInterceptors();
+    }
     const allocator = heap.smp_allocator;
     // This should be our first allocation
-    const shadow = try initializeShadowMemory();
+    const shadow = try initializeShadowMemory(&options);
     // Pass failing allocator to ensure that we don't allocate here. Explicitly allowed in the docs
     global_io = .init(mem.Allocator.failing, .{});
     const sanitizer: Sanitizer = try .init(global_io.io(), allocator, shadow, options);
@@ -1208,6 +1220,8 @@ fn asanInit() callconv(.c) void {
                     // strict_global_init_order implies check_global_init_order
                     parsed.check_global_init_order = true;
                 }
+            } else if (native_os == .linux and mem.eql(u8, name, "use_madv_dontdump")) {
+                parsed.use_madv_dontdump = parseBooleanOption("use_madv_dontdump", value);
             } else {
                 @panic("unknown option in ASAN_OPTIONS");
             }
@@ -2119,7 +2133,7 @@ fn asanMemmove(dst: ?*anyopaque, src: ?*const anyopaque, size: usize) callconv(.
 fn asanStrcpy(dst: ?*c_char, src: ?*const c_char) callconv(.c) ?*c_char {
     if (!is_init.load(.acquire)) {
         @branchHint(.unlikely);
-        return strcpy(dst, src);
+        return real(.strcpy)(dst, src);
     }
     const dst_non_null = dst orelse panicExtra(@returnAddress(), "received null pointer for strcpy destination", .{});
     const src_non_null = src orelse panicExtra(@returnAddress(), "received null pointer for strcpy source", .{});
@@ -2135,7 +2149,7 @@ fn asanStrcpy(dst: ?*c_char, src: ?*const c_char) callconv(.c) ?*c_char {
 fn asanStrncpy(dst: ?*c_char, src: ?*const c_char, count: usize) callconv(.c) ?*c_char {
     if (!is_init.load(.acquire)) {
         @branchHint(.unlikely);
-        return strncpy(dst, src, count);
+        return real(.strncpy)(dst, src, count);
     }
     const dst_non_null = dst orelse panicExtra(@returnAddress(), "received null pointer for strncpy destination", .{});
     const src_non_null = src orelse panicExtra(@returnAddress(), "received null pointer for strncpy source", .{});
@@ -2147,13 +2161,13 @@ fn asanStrncpy(dst: ?*c_char, src: ?*const c_char, count: usize) callconv(.c) ?*
     if (instance.memoryIsPoisoned(dst_bytes[0..count]) != null) {
         reportBadAccess(@intFromPtr(dst_bytes), count, .write, @returnAddress());
     }
-    return strncpy(dst, src, count);
+    return real(.strncpy)(dst, src, count);
 }
 
 fn asanStrlen(str: ?*const c_char) callconv(.c) usize {
     if (!is_init.load(.acquire)) {
         @branchHint(.unlikely);
-        return strlen(str);
+        return real(.strlen)(str);
     }
     const str_non_null = str orelse panicExtra(@returnAddress(), "received null pointer for strlen", .{});
     const cstring = instance.cstring(@ptrCast(str_non_null)) orelse panicExtra(@returnAddress(), "no null byte found for strcpy source", .{});
@@ -2163,7 +2177,7 @@ fn asanStrlen(str: ?*const c_char) callconv(.c) usize {
 fn asanStrcmp(lhs: ?*const c_char, rhs: ?*const c_char) callconv(.c) c_int {
     if (!is_init.load(.acquire)) {
         @branchHint(.unlikely);
-        return strcmp(lhs, rhs);
+        return real(.strcmp)(lhs, rhs);
     }
     const lhs_non_null = lhs orelse panicExtra(@returnAddress(), "received null pointer for strcmp lhs", .{});
     const rhs_non_null = rhs orelse panicExtra(@returnAddress(), "received null pointer for strcmp rhs", .{});
@@ -2173,7 +2187,7 @@ fn asanStrcmp(lhs: ?*const c_char, rhs: ?*const c_char) callconv(.c) c_int {
     if (instance.cstring(@ptrCast(rhs_non_null)) == null) {
         panicExtra(@returnAddress(), "no null byte found for strcpy rhs", .{});
     }
-    return strcmp(lhs, rhs);
+    return real(.strcmp)(lhs, rhs);
 }
 
 fn asanStrdup(str: ?*const c_char) callconv(.c) ?*c_char {
@@ -2187,14 +2201,14 @@ fn asanStrdup(str: ?*const c_char) callconv(.c) ?*c_char {
         setErrno(.NOMEM);
         return null;
     };
-    @memcpy(dst, src);
+    _ = real(.memcpy)(dst.ptr, src.ptr, dst.len);
     return @ptrCast(dst.ptr);
 }
 
 fn asanStrcat(s1: ?*c_char, s2: ?*const c_char) callconv(.c) ?*c_char {
     if (!is_init.load(.acquire)) {
         @branchHint(.unlikely);
-        return strcat(s1, s2);
+        return real(.strcat)(s1, s2);
     }
     const s1_non_null = s1 orelse panicExtra(@returnAddress(), "received null pointer for strcat s1", .{});
     const s2_non_null = s2 orelse panicExtra(@returnAddress(), "received null pointer for strcat s2", .{});
@@ -2206,17 +2220,53 @@ fn asanStrcat(s1: ?*c_char, s2: ?*const c_char) callconv(.c) ?*c_char {
     if (instance.memoryIsPoisoned(lhs.ptr[0 .. lhs.len - 1 + rhs.len]) != null) {
         reportBadAccess(@intFromPtr(lhs.ptr), lhs.len - 1 + rhs.len, .write, @returnAddress());
     }
-    return strcat(s1, s2);
+    return real(.strcat)(s1, s2);
 }
 
-fn initializeShadowMemory() !ShadowMemory {
+fn initializeShadowMemory(options: *const Sanitizer.Options) !ShadowMemory {
     if (comptime native_os.isDarwin()) {
-        return darwin.initializeShadowMemory();
+        return darwin.initializeShadowMemory(options);
     } else if (comptime native_os == .linux) {
-        return linux.initializeShadowMemory();
+        return linux.initializeShadowMemory(options);
     } else {
         @compileError("unsupported OS");
     }
+}
+
+const InterceptedFns = struct {
+    memcpy: *const fn(?*anyopaque, ?*const anyopaque, usize) callconv(.c) ?*anyopaque,
+    memset: *const fn(?*anyopaque, c_int, usize) callconv(.c) ?*anyopaque,
+    memmove: *const fn(?*anyopaque, ?*const anyopaque, usize) callconv(.c) ?*anyopaque,
+    strcpy: *const fn(?*c_char, ?*const c_char) callconv(.c) ?*c_char,
+    strncpy: *const fn(?*c_char, ?*const c_char, usize) callconv(.c) ?*c_char,
+    strlen: *const fn(?*const c_char) callconv(.c) usize,
+    strcat: *const fn(?*c_char, ?*const c_char) callconv(.c) ?*c_char,
+    strdup: *const fn(?*const c_char) callconv(.c) ?*c_char,
+    strcmp: *const fn(?*const c_char, ?*const c_char) callconv(.c) c_int,
+};
+
+const RealFn = std.meta.FieldEnum(InterceptedFns);
+
+/// Get the "real" underlying version of an intercepted function.
+fn real(comptime real_fn: RealFn) @FieldType(InterceptedFns, @tagName(real_fn)) {
+    if (comptime builtin.is_test or native_os.isDarwin()) {
+        // Noop on Darwin because intercepted functions are resolved at compile time
+        return comptime switch (real_fn) {
+            .memcpy => memcpy,
+            .memset => memset,
+            .memmove => memmove,
+            .strcpy => strcpy,
+            .strncpy => strncpy,
+            .strlen => strlen,
+            .strcat => strcat,
+            .strdup => strdup,
+            .strcmp => strcmp,
+        };
+    }
+    if (comptime native_os == .linux) {
+        return linux.real(real_fn);
+    }
+    @compileError("unsupported OS");
 }
 
 const linux = struct {
@@ -2224,7 +2274,7 @@ const linux = struct {
         assert(native_os == .linux);
     }
 
-    pub fn initializeShadowMemory() !ShadowMemory {
+    pub fn initializeShadowMemory(options: *const Sanitizer.Options) !ShadowMemory {
         // TODO: we need to detect if ASLR is on.
         const low_shadow_start = 0x00007fff8000;
         const low_shadow_end = 0x00008fff6fff;
@@ -2234,8 +2284,8 @@ const linux = struct {
         const high_shadow_end = 0x10007fff7fff;
         // Pad low shadow region on the left by a page
         const low_shadow_start_padded = low_shadow_start;
-        _ = try reserveShadow(low_shadow_start_padded, low_shadow_end);
-        _ = try reserveShadow(high_shadow_start, high_shadow_end);
+        _ = try reserveShadow(low_shadow_start_padded, low_shadow_end, options);
+        _ = try reserveShadow(high_shadow_start, high_shadow_end, options);
         try protectShadowGap(shadow_gap_start, shadow_gap_end);
 
         return .{ .start_addr = low_shadow_start };
@@ -2243,7 +2293,7 @@ const linux = struct {
 
     /// On Linux, the instrumentation provides the start and end of the __asan_globals section
     /// in the ELF.
-    pub fn asanRegisterElfGlobals(flag: *usize, maybe_start: ?*anyopaque, maybe_end: ?*anyopaque) void {
+    pub fn asanRegisterElfGlobals(flag: *usize, maybe_start: ?*anyopaque, maybe_end: ?*anyopaque) callconv(.c) void {
         if (flag.* == 1 or maybe_start == maybe_end) {
             return;
         }
@@ -2255,7 +2305,7 @@ const linux = struct {
         flag.* = 1;
     }
 
-    pub fn asanUnregisterElfGlobals(flag: *usize, maybe_start: ?*anyopaque, maybe_end: ?*anyopaque) void {
+    pub fn asanUnregisterElfGlobals(flag: *usize, maybe_start: ?*anyopaque, maybe_end: ?*anyopaque) callconv(.c) void {
         if (flag.* == 0 or maybe_start == maybe_end) {
             return;
         }
@@ -2265,6 +2315,20 @@ const linux = struct {
         const globals = start[0 .. size / @sizeOf(AsanGlobal)];
         unregisterAsanGlobals(globals);
         flag.* = 0;
+    }
+
+    var real_fns: InterceptedFns = undefined;
+
+    pub fn initializeInterceptors() void {
+        const rtld_next: ?*anyopaque = @ptrFromInt(std.math.maxInt(usize));
+        const info = @typeInfo(RealFn).@"enum";
+        inline for (info.field_names) |field| {
+            @field(real_fns, field) = @ptrCast(std.c.dlsym(rtld_next, field));
+        }
+    }
+
+    pub fn real(comptime real_fn: RealFn) @FieldType(InterceptedFns, @tagName(real_fn)) {
+        return @field(real_fns, @tagName(real_fn));
     }
 };
 
@@ -2276,7 +2340,7 @@ const darwin = struct {
     /// Max virtual address for 64-bit macOS
     const max_vm = (1 << 47) - 1;
 
-    pub fn initializeShadowMemory() !ShadowMemory {
+    pub fn initializeShadowMemory(options: *const Sanitizer.Options) !ShadowMemory {
         const shadow_size = max_vm >> 3;
         const alignment = heap.pageSize() << 3;
         const left_padding = heap.pageSize();
@@ -2292,8 +2356,8 @@ const darwin = struct {
 
         // Pad low shadow region on the left by a page
         const low_shadow_start_padded = low_shadow_start - heap.pageSize();
-        const low_shadow = try reserveShadow(low_shadow_start_padded, low_shadow_end);
-        _ = try reserveShadow(high_shadow_start, high_shadow_end);
+        const low_shadow = try reserveShadow(low_shadow_start_padded, low_shadow_end, options);
+        _ = try reserveShadow(high_shadow_start, high_shadow_end, options);
         try protectShadowGap(shadow_gap_start, shadow_gap_end);
 
         return .{ .start_addr = @intFromPtr(low_shadow.ptr) };
@@ -2677,7 +2741,7 @@ fn interceptSymbol(comptime original: *const anyopaque, comptime replacement: *c
             .{ .name = "__interpose_" ++ name, .linkage = .weak, .visibility = .hidden, .section = "__DATA,__interpose" },
         );
     } else {
-        // TODO: Linux symbol interception
+        @export(replacement, .{ .name = name, .linkage = .weak });
     }
 }
 
