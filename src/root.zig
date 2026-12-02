@@ -1104,8 +1104,7 @@ fn reserveShadow(start: usize, end: usize, options: *const Sanitizer.Options) ![
     assert((end + 1) % heap.pageSize() == 0);
     const length = end - start + 1;
     const ptr: [*]align(heap.page_size_min) u8 = @ptrFromInt(start);
-    // TODO: I'm pretty sure std.posix is deprecated?
-    const region: []align(heap.page_size_min) PoisonValue = @ptrCast(try std.posix.mmap(
+    const rc = std.c.mmap(
         ptr,
         length,
         .{ .READ = true, .WRITE = true },
@@ -1117,7 +1116,12 @@ fn reserveShadow(start: usize, end: usize, options: *const Sanitizer.Options) ![
         },
         -1,
         0,
-    ));
+    );
+    if (rc == std.c.MAP_FAILED) {
+        return error.MapFailed;
+    }
+    const region_ptr: [*]align(heap.page_size_min) PoisonValue = @ptrCast(@alignCast(rc));
+    const region = region_ptr[0..length];
     if (native_os == .linux and options.use_madv_dontdump) {
         // Don't dump shadow memory. This can take a very long time on Linux
         _ = std.c.madvise(region.ptr, region.len, std.c.MADV.DONTDUMP);
@@ -1128,7 +1132,7 @@ fn reserveShadow(start: usize, end: usize, options: *const Sanitizer.Options) ![
 fn protectShadowGap(start: usize, end: usize, options: *const Sanitizer.Options) !void {
     const length = end - start + 1;
     const ptr: [*]align(heap.page_size_min) u8 = @ptrFromInt(start);
-    const region = try std.posix.mmap(
+    const rc = std.c.mmap(
         ptr,
         length,
         .{ .READ = false, .WRITE = false },
@@ -1141,6 +1145,11 @@ fn protectShadowGap(start: usize, end: usize, options: *const Sanitizer.Options)
         -1,
         0,
     );
+    if (rc == std.c.MAP_FAILED) {
+        return error.MapFailed;
+    }
+    const region_ptr: [*]align(heap.page_size_min) u8 = @ptrCast(@alignCast(rc));
+    const region = region_ptr[0..length];
     if (native_os == .linux and options.use_madv_dontdump) {
         // Don't dump the shadow gap. This can take a very long time on Linux
         _ = std.c.madvise(region.ptr, region.len, std.c.MADV.DONTDUMP);
