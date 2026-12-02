@@ -1454,7 +1454,7 @@ fn reportBadAccess(addr: usize, n: usize, op: FailedOperation, ra: usize) noretu
         },
         inline .global_overflow, .init_order => {
             const kind = switch (reason) {
-                .global_overflow => "use after return",
+                .global_overflow => "global buffer overflow",
                 .init_order => "initialization order fiasco",
                 else => unreachable,
             };
