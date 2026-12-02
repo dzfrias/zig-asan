@@ -131,7 +131,7 @@ const Sanitizer = struct {
         const alloc: [*]align(16) u8 = @alignCast(self.backing.rawAlloc(aligned_size, alignment, @returnAddress()) orelse return error.OutOfMemory);
         // Align the user allocation to the requested alignment (at least 16)
         const user_start: [*]align(16) u8 = @alignCast(mem.alignPointer(alloc[rz_size..], alignment.toByteUnits()) orelse
-            @panic("alignment could not fit in address space"));
+            return error.OutOfMemory);
         assert(user_alignment.check(@intFromPtr(user_start)));
 
         const addr_buf = try self.backing.alloc(usize, self.options.stack_trace_max);
@@ -294,8 +294,8 @@ const Sanitizer = struct {
     /// The CPU stack needs to be unpoisoned because the compiler instruments local variables with
     /// redzones. The fake stack needs to be "garbage collected" because it has fake frames that
     /// correspond to real CPU frames, and those CPU frames are now unreachable.
-    pub fn unpoisonStacks(self: *Sanitizer, fa: usize) void {
-        const stack_bounds = stackBounds();
+    pub fn unpoisonStacks(self: *Sanitizer, fa: usize) mem.Allocator.Error!void {
+        const stack_bounds = try stackBounds();
         const top = stack_bounds.bottom + stack_bounds.size;
         const bottom = mem.alignBackward(usize, fa, heap.pageSize());
         assert(top >= bottom);
@@ -883,7 +883,7 @@ const FakeStack = struct {
     pub fn gc(self: *FakeStack, gpa: mem.Allocator, fa: usize) mem.Allocator.Error!std.ArrayList(FakeFrame) {
         var frames: std.ArrayList(FakeFrame) = .empty;
         errdefer frames.deinit(gpa);
-        const stack_bounds = stackBounds();
+        const stack_bounds = try stackBounds();
         const top = stack_bounds.bottom + stack_bounds.size;
         // Frame address should be within stack bounds
         assert(fa >= stack_bounds.bottom and fa < top);
@@ -999,7 +999,7 @@ const StackBounds = struct {
     size: usize,
 };
 
-fn stackBounds() StackBounds {
+fn stackBounds() mem.Allocator.Error!StackBounds {
     const global = struct {
         var cached_bottom: std.atomic.Value(usize) = .init(0);
         var cached_size: std.atomic.Value(usize) = .init(0);
@@ -1034,7 +1034,7 @@ fn stackBounds() StackBounds {
             global.cached_bottom.store(@intFromPtr(stack_bottom), .unordered);
         } else if (result == @backingInt(std.c.E.NOMEM)) {
             // POSIX allows pthread_attr_init to return NOMEM
-            @panic("OOM");
+            return error.OutOfMemory;
         } else {
             panicExtra(@returnAddress(), "unknown pthread_attr_init error code: {}", .{result});
         }
@@ -1201,47 +1201,61 @@ fn deinit() void {
 
 fn asanInit() callconv(.c) void {
     // We can't use Zig's environment API because it is not global.
-    const options: Sanitizer.Options = if (std.c.getenv("ASAN_OPTIONS")) |options_env| blk: {
-        var parsed: Sanitizer.Options = .{};
-        var it = mem.splitScalar(u8, mem.span(options_env), ',');
-        while (it.next()) |option| {
-            const name, const value = mem.cutScalar(u8, option, '=') orelse @panic("expected '=' in ASAN_OPTIONS");
-            if (mem.eql(u8, name, "detect_stack_use_after_return")) {
-                parsed.detect_stack_uar = parseBooleanOption("detect_stack_use_after_return", value);
-            } else if (mem.eql(u8, name, "quarantine_size_mb")) {
-                const size_mb = std.fmt.parseInt(usize, value, 10) catch
-                    @panic("a valid integer should be passed to quarantine_size_mb");
-                parsed.quarantine_size = size_mb * 1024 * 1024;
-            } else if (mem.eql(u8, name, "stack_trace_max")) {
-                const n = std.fmt.parseInt(usize, value, 10) catch
-                    @panic("a valid integer should be passed to stack_trace_max");
-                parsed.stack_trace_max = n;
-            } else if (mem.eql(u8, name, "check_initialization_order")) {
-                parsed.check_global_init_order = parseBooleanOption("check_initialization_order", value);
-            } else if (mem.eql(u8, name, "strict_init_order")) {
-                parsed.strict_global_init_order = parseBooleanOption("strict_init_order", value);
-                if (parsed.strict_global_init_order) {
-                    // strict_global_init_order implies check_global_init_order
-                    parsed.check_global_init_order = true;
-                }
-            } else if (native_os == .linux and mem.eql(u8, name, "use_madv_dontdump")) {
-                parsed.use_madv_dontdump = parseBooleanOption("use_madv_dontdump", value);
-            } else {
-                @panic("unknown option in ASAN_OPTIONS");
+    const options: Sanitizer.Options = if (std.c.getenv("ASAN_OPTIONS")) |options_env|
+        parseOptions(options_env) catch |e| {
+            const stderr = std.debug.lockStderr(&.{}).terminal();
+            switch (e) {
+                error.BadBoolean => stderr.writer.writeAll("AddressSanitizer: invalid value for bool option\n") catch {},
+                error.BadInteger => stderr.writer.writeAll("AddressSanitizer: invalid value for integer option\n") catch {},
+                error.ExpectedEq => stderr.writer.writeAll("AddressSanitizer: expected '=' after option name\n") catch {},
             }
+            std.debug.unlockStderr();
+            std.process.exit(1);
         }
-        break :blk parsed;
-    } else .{};
-    init(options) catch |e| panic("error initializing ASan runtime: {}", .{e});
+    else .{};
+    init(options) catch |e| {
+        const stderr = std.debug.lockStderr(&.{}).terminal();
+        stderr.writer.print("AddressSanitizer: could not initialize runtime: {}", .{e}) catch {};
+        std.debug.unlockStderr();
+        std.process.exit(1);
+    };
 }
 
-fn parseBooleanOption(comptime flag_name: []const u8, value: []const u8) bool {
+fn parseOptions(options_str: [*:0]const u8) error{ BadBoolean, BadInteger, ExpectedEq }!Sanitizer.Options {
+    var parsed: Sanitizer.Options = .{};
+    var it = mem.splitScalar(u8, mem.span(options_str), ',');
+    while (it.next()) |option| {
+        const name, const value = mem.cutScalar(u8, option, '=') orelse return error.ExpectedEq;
+        if (mem.eql(u8, name, "detect_stack_use_after_return")) {
+            parsed.detect_stack_uar = try parseBooleanOption(value);
+        } else if (mem.eql(u8, name, "quarantine_size_mb")) {
+            const size_mb = std.fmt.parseInt(usize, value, 10) catch return error.BadInteger;
+            parsed.quarantine_size = size_mb * 1024 * 1024;
+        } else if (mem.eql(u8, name, "stack_trace_max")) {
+            const n = std.fmt.parseInt(usize, value, 10) catch return error.BadInteger;
+            parsed.stack_trace_max = n;
+        } else if (mem.eql(u8, name, "check_initialization_order")) {
+            parsed.check_global_init_order = try parseBooleanOption(value);
+        } else if (mem.eql(u8, name, "strict_init_order")) {
+            parsed.strict_global_init_order = try parseBooleanOption(value);
+            if (parsed.strict_global_init_order) {
+                // strict_global_init_order implies check_global_init_order
+                parsed.check_global_init_order = true;
+            }
+        } else if (native_os == .linux and mem.eql(u8, name, "use_madv_dontdump")) {
+            parsed.use_madv_dontdump = try parseBooleanOption(value);
+        }
+    }
+    return parsed;
+}
+
+fn parseBooleanOption(value: []const u8) error{BadBoolean}!bool {
     if (mem.eql(u8, value, "1") or mem.eql(u8, value, "true")) {
         return true;
     } else if (mem.eql(u8, value, "0") or mem.eql(u8, value, "false")) {
         return false;
     } else {
-        @panic(std.fmt.comptimePrint("{s} must be set to '0', '1', 'true', or 'false'", .{flag_name}));
+        return error.BadBoolean;
     }
 }
 
@@ -1700,7 +1714,9 @@ fn asanHandleNoReturn() callconv(.c) void {
         @branchHint(.unlikely);
         return;
     }
-    instance.unpoisonStacks(@frameAddress());
+    // Unpoison the stacks. We can't do anything about an OOM in this situation so we just discard
+    // the error.
+    instance.unpoisonStacks(@frameAddress()) catch {};
 }
 
 fn asanSetShadow00(addr: usize, size: usize) callconv(.c) void {
@@ -1796,17 +1812,17 @@ fn registerAsanGlobals(globals: []const AsanGlobal) void {
     defer globals_lock.unlock(instance.io);
     for (globals) |global| {
         poisonGlobalRedzones(global);
-        all_globals.append(instance.backing, global) catch @panic("OOM");
+        all_globals.append(instance.backing, global) catch break;
         if (global.has_dynamic_init > 0 and instance.options.check_global_init_order) {
             assert(global.module_name != null);
             const module_globals = dynamic_globals.getOrPut(
                 instance.backing,
                 global.module_name,
-            ) catch @panic("OOM");
+            ) catch break;
             if (!module_globals.found_existing) {
                 module_globals.value_ptr.* = .empty;
             }
-            module_globals.value_ptr.append(instance.backing, .{ .inner = global }) catch @panic("OOM");
+            module_globals.value_ptr.append(instance.backing, .{ .inner = global }) catch break;
         }
     }
     // Poison global metadata
