@@ -1125,10 +1125,10 @@ fn reserveShadow(start: usize, end: usize, options: *const Sanitizer.Options) ![
     return region;
 }
 
-fn protectShadowGap(start: usize, end: usize) !void {
+fn protectShadowGap(start: usize, end: usize, options: *const Sanitizer.Options) !void {
     const length = end - start + 1;
     const ptr: [*]align(heap.page_size_min) u8 = @ptrFromInt(start);
-    _ = try std.posix.mmap(
+    const region = try std.posix.mmap(
         ptr,
         length,
         .{ .READ = false, .WRITE = false },
@@ -1141,6 +1141,10 @@ fn protectShadowGap(start: usize, end: usize) !void {
         -1,
         0,
     );
+    if (native_os == .linux and options.use_madv_dontdump) {
+        // Don't dump the shadow gap. This can take a very long time on Linux
+        _ = std.c.madvise(region.ptr, region.len, std.c.MADV.DONTDUMP);
+    }
 }
 
 /// Thread-safe initialization of global ASan runtime
@@ -2286,7 +2290,7 @@ const linux = struct {
         const low_shadow_start_padded = low_shadow_start;
         _ = try reserveShadow(low_shadow_start_padded, low_shadow_end, options);
         _ = try reserveShadow(high_shadow_start, high_shadow_end, options);
-        try protectShadowGap(shadow_gap_start, shadow_gap_end);
+        try protectShadowGap(shadow_gap_start, shadow_gap_end, options);
 
         return .{ .start_addr = low_shadow_start };
     }
