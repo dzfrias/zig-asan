@@ -1212,7 +1212,8 @@ fn asanInit() callconv(.c) void {
             std.debug.unlockStderr();
             std.process.exit(1);
         }
-    else .{};
+    else
+        .{};
     init(options) catch |e| {
         const stderr = std.debug.lockStderr(&.{}).terminal();
         stderr.writer.print("AddressSanitizer: could not initialize runtime: {}", .{e}) catch {};
@@ -2254,15 +2255,15 @@ fn initializeShadowMemory(options: *const Sanitizer.Options) !ShadowMemory {
 }
 
 const InterceptedFns = struct {
-    memcpy: *const fn(?*anyopaque, ?*const anyopaque, usize) callconv(.c) ?*anyopaque,
-    memset: *const fn(?*anyopaque, c_int, usize) callconv(.c) ?*anyopaque,
-    memmove: *const fn(?*anyopaque, ?*const anyopaque, usize) callconv(.c) ?*anyopaque,
-    strcpy: *const fn(?*c_char, ?*const c_char) callconv(.c) ?*c_char,
-    strncpy: *const fn(?*c_char, ?*const c_char, usize) callconv(.c) ?*c_char,
-    strlen: *const fn(?*const c_char) callconv(.c) usize,
-    strcat: *const fn(?*c_char, ?*const c_char) callconv(.c) ?*c_char,
-    strdup: *const fn(?*const c_char) callconv(.c) ?*c_char,
-    strcmp: *const fn(?*const c_char, ?*const c_char) callconv(.c) c_int,
+    memcpy: *const fn (?*anyopaque, ?*const anyopaque, usize) callconv(.c) ?*anyopaque,
+    memset: *const fn (?*anyopaque, c_int, usize) callconv(.c) ?*anyopaque,
+    memmove: *const fn (?*anyopaque, ?*const anyopaque, usize) callconv(.c) ?*anyopaque,
+    strcpy: *const fn (?*c_char, ?*const c_char) callconv(.c) ?*c_char,
+    strncpy: *const fn (?*c_char, ?*const c_char, usize) callconv(.c) ?*c_char,
+    strlen: *const fn (?*const c_char) callconv(.c) usize,
+    strcat: *const fn (?*c_char, ?*const c_char) callconv(.c) ?*c_char,
+    strdup: *const fn (?*const c_char) callconv(.c) ?*c_char,
+    strcmp: *const fn (?*const c_char, ?*const c_char) callconv(.c) c_int,
 };
 
 const RealFn = std.meta.FieldEnum(InterceptedFns);
@@ -2378,7 +2379,7 @@ const darwin = struct {
         const low_shadow_start_padded = low_shadow_start - heap.pageSize();
         const low_shadow = try reserveShadow(low_shadow_start_padded, low_shadow_end, options);
         _ = try reserveShadow(high_shadow_start, high_shadow_end, options);
-        try protectShadowGap(shadow_gap_start, shadow_gap_end);
+        try protectShadowGap(shadow_gap_start, shadow_gap_end, options);
 
         return .{ .start_addr = @intFromPtr(low_shadow.ptr) };
     }
