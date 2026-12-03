@@ -3117,3 +3117,36 @@ test "global quarantine" {
     // global quarantine drain
     try std.testing.expect(ta.frees >= 3);
 }
+
+test "memintrinsics" {
+    var threaded_io: std.Io.Threaded = .init(mem.Allocator.failing, .{});
+    const buffer = heap.page_allocator.alloc(u8, 9216) catch @panic("OOM");
+    defer heap.page_allocator.free(buffer);
+    var ta: TestAllocator = .init(threaded_io.io(), heap.smp_allocator, buffer);
+    defer ta.deinit();
+    const allocator = ta.allocator();
+    var sanitizer: Sanitizer = try .init(threaded_io.io(), allocator, ta.shadow, .{});
+    defer sanitizer.deinit();
+    const buf1 = try sanitizer.allocate(37, .@"8", @returnAddress());
+    defer sanitizer.free(buf1.ptr) catch {};
+    // Test memset
+    try sanitizer.memset(buf1.ptr, 'D', 11);
+    try std.testing.expectEqualSlices(u8, &@as([10]u8, @splat('D')), buf1[0..10]);
+    try std.testing.expectError(error.WriteToPoisoned, sanitizer.memset(buf1.ptr, 'X', 40));
+    const buf2 = try sanitizer.allocate(55, .@"8", @returnAddress());
+    defer sanitizer.free(buf2.ptr) catch {};
+    try sanitizer.memset(buf2.ptr, 'A', 55);
+    // Test memcpy
+    try std.testing.expectError(error.WriteToPoisoned, sanitizer.memcpy(buf1.ptr, buf2.ptr, 55));
+    try std.testing.expectError(error.ReadFromPoisoned, sanitizer.memcpy(buf2.ptr, buf1.ptr, 55));
+    try std.testing.expectError(error.RegionsOverlap, sanitizer.memcpy(buf1[5..].ptr, buf1.ptr, 10));
+    try sanitizer.memcpy(buf1.ptr, buf2.ptr, 37);
+    try std.testing.expectEqualSlices(u8, &@as([37]u8, @splat('A')), buf1);
+    // Test memmove
+    try std.testing.expectError(error.WriteToPoisoned, sanitizer.memmove(buf1.ptr, buf2.ptr, 55));
+    try std.testing.expectError(error.ReadFromPoisoned, sanitizer.memmove(buf2.ptr, buf1.ptr, 55));
+    buf1[0] = 'B';
+    try sanitizer.memmove(buf1[1..].ptr, buf1.ptr, 5);
+    try std.testing.expectEqualSlices(u8, &.{ 'B', 'B', 'A', 'A', 'A' }, buf1[0..5]);
+    try std.testing.expectEqualSlices(u8, &@as([32]u8, @splat('A')), buf1[5..]);
+}
