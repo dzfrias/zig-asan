@@ -2011,7 +2011,7 @@ fn asanRealloc(old: ?*anyopaque, new_size: usize) callconv(.c) ?*anyopaque {
     }
     const result = instance.reallocate(@ptrCast(non_null), new_size, .@"1", @returnAddress()) catch |e| switch (e) {
         error.DoubleFree, error.NotAllocated => |free_err| reportFreeError(free_err, non_null, @returnAddress()),
-        else => {
+        error.OutOfMemory => {
             setErrno(.NOMEM);
             return null;
         },
@@ -2038,7 +2038,7 @@ fn asanReallocf(old: ?*anyopaque, new_size: usize) callconv(.c) ?*anyopaque {
     const result = instance.reallocate(@ptrCast(non_null), new_size, .@"1", @returnAddress()) catch |e| {
         switch (e) {
             error.DoubleFree, error.NotAllocated => |free_err| reportFreeError(free_err, non_null, @returnAddress()),
-            else => {
+            error.OutOfMemory => {
                 setErrno(.NOMEM);
                 instance.free(@ptrCast(non_null)) catch |err| reportFreeError(err, non_null, @returnAddress());
                 return null;
@@ -2101,7 +2101,7 @@ fn asanPosixMemalign(memptr: ?*(?*anyopaque), alignment_bytes: usize, size: usiz
     if (!std.math.isPowerOfTwo(alignment_bytes) or alignment_bytes < @sizeOf(usize)) {
         return @backingInt(std.c.E.INVAL);
     }
-    const non_null = memptr orelse @panic("passed NULL to posix_memalign");
+    const non_null = memptr orelse panicExtra(@returnAddress(), "passed NULL to posix_memalign", .{});
     const alloc = instance.allocate(size, .fromByteUnits(alignment_bytes), @returnAddress()) catch return @backingInt(std.c.E.NOMEM);
     non_null.* = alloc.ptr;
     return 0;
@@ -2121,12 +2121,12 @@ fn asanMemcpy(dst: ?*anyopaque, src: ?*const anyopaque, size: usize) callconv(.c
         @branchHint(.unlikely);
         asanInit();
     }
-    const dst_non_null = dst orelse @panic("received null pointer for memcpy destination");
-    const src_non_null = src orelse @panic("received null pointer for memcpy source");
+    const dst_non_null = dst orelse panicExtra(@returnAddress(), "received null pointer for memcpy destination", .{});
+    const src_non_null = src orelse panicExtra(@returnAddress(), "received null pointer for memcpy source", .{});
     instance.memcpy(@ptrCast(dst_non_null), @ptrCast(src_non_null), size) catch |e| switch (e) {
         error.WriteToPoisoned => reportBadAccess(@intFromPtr(dst_non_null), size, .write, @returnAddress()),
         error.ReadFromPoisoned => reportBadAccess(@intFromPtr(src_non_null), size, .read, @returnAddress()),
-        error.RegionsOverlap => @panic("memcpy regions overlap"),
+        error.RegionsOverlap => panicExtra(@returnAddress(), "memcpy regions overlap", .{}),
     };
     return dst;
 }
