@@ -35,6 +35,7 @@
 ///   initialized in a defined way. Note that LLVM ASan defaults this option to false.
 /// - strict_init_order (default false): set to make sure that dynamically initialized globals cannot
 ///   use globals from other modules at all. Stronger version of check_initialization_order.
+/// - serialize_errors (default false): set to serialize errors in the ZON format.
 /// - use_madv_dontdump (Linux, default true): set to use madvise with DONTDUMP advice on shadow
 ///   memory.
 const std = @import("std");
@@ -72,12 +73,15 @@ const Sanitizer = struct {
     threadlocal var fake_stack: FakeStack = .default;
     threadlocal var fake_stack_gc: bool = false;
 
+    /// TODO: we should decouple this from the Sanitizer struct... some of these fields
+    /// are not relevant to the Sanitizer and are instead relevant to the runtime.
     pub const Options = struct {
         detect_stack_uar: bool = false,
         quarantine_size: usize = if (builtin.is_test) 1 << 11 else 1 << 28,
         stack_trace_max: usize = 8,
         check_global_init_order: bool = true,
         strict_global_init_order: bool = false,
+        serialize_errors: bool = false,
         // Only Linux has this madvise option
         use_madv_dontdump: if (native_os == .linux) bool else void = if (native_os == .linux) true else {},
     };
@@ -338,6 +342,9 @@ const Sanitizer = struct {
     }
 
     pub fn setUnpoisoned(self: *Sanitizer, memory: []align(8) const u8) void {
+        if (memory.len == 0) {
+            return;
+        }
         const remainder = memory.len % 8;
         var shadow_mem = self.shadow.shadowMemory(memory);
         // Unpoison bytes of main memory (in multiple of 8)
@@ -1252,6 +1259,8 @@ fn parseOptions(options_str: [*:0]const u8) error{ BadBoolean, BadInteger, Expec
                 // strict_global_init_order implies check_global_init_order
                 parsed.check_global_init_order = true;
             }
+        } else if (mem.eql(u8, name, "serialize_errors")) {
+            parsed.serialize_errors = try parseBooleanOption(value);
         } else if (native_os == .linux and mem.eql(u8, name, "use_madv_dontdump")) {
             parsed.use_madv_dontdump = try parseBooleanOption(value);
         }
@@ -1365,7 +1374,15 @@ const FailedOperation = enum {
     }
 };
 fn reportBadAccess(addr: usize, n: usize, op: FailedOperation, ra: usize) noreturn {
+    // TODO: our exit path should use std.process.exit instead of panic.
+    // Write error return traces manually
     const reason = inferBadAccessReason(addr);
+
+    if (instance.options.serialize_errors) {
+        dumpSerializedBadAccess(addr, n, op, ra, reason);
+        // The serialized dump will already contain a stack trace, so we just exit.
+        std.process.exit(1);
+    }
 
     switch (reason) {
         .heap_uaf => |header| {
@@ -1495,6 +1512,220 @@ fn reportBadAccess(addr: usize, n: usize, op: FailedOperation, ra: usize) noretu
         },
     }
 }
+
+/// An alternative to printing a full AddressSanitizer report. This functionality is best used for
+/// testing. This function does contain stack trace information, but any unknown symbols will be
+/// skipped.
+fn dumpSerializedBadAccess(
+    addr: usize,
+    n: usize,
+    op: FailedOperation,
+    ra: usize,
+    reason: BadAccessReason,
+) void {
+    const ThreadIdSet = struct {
+        ids: std.ArrayList(std.Thread.Id),
+
+        const Self = @This();
+
+        pub const empty: Self = .{ .ids = .empty };
+
+        /// Get a thread id. This will allocate a new thread id if necessary.
+        pub fn get(
+            self: *Self,
+            gpa: mem.Allocator,
+            id: std.Thread.Id,
+        ) mem.Allocator.Error!usize {
+            for (self.ids.items, 0..) |existing_id, i| {
+                if (existing_id == id) {
+                    return i;
+                }
+            }
+            try self.ids.append(gpa, id);
+            return self.ids.items.len - 1;
+        }
+    };
+    const AllocInfo = struct {
+        thread: ?usize,
+        size: usize,
+        stack_trace: []const StackTraceEntry,
+    };
+    const StackSymbolInfo = struct {
+        name: []const u8,
+        offset: usize,
+        size: usize,
+        line: usize,
+        access_description: AccessDescription,
+    };
+    const GlobalInfo = struct {
+        name: []const u8,
+        access_description: AccessDescription,
+    };
+    const Info = union(enum) {
+        heap_use_after_free: struct {
+            freed_alloc: AllocInfo,
+        },
+        heap_buffer_overflow: struct {
+            closest_alloc: AllocInfo,
+            access_description: AccessDescription,
+        },
+        stack_use_after_return: struct {
+            access_offset: usize,
+            symbols: []const StackSymbolInfo,
+        },
+        stack_use_after_scope: struct {
+            access_offset: usize,
+            symbols: []const StackSymbolInfo,
+        },
+        stack_buffer_overflow: struct {
+            access_offset: usize,
+            symbols: []const StackSymbolInfo,
+        },
+        global_buffer_overflow: struct {
+            globals: []const GlobalInfo,
+        },
+        initialization_order_fiasco: struct {
+            globals: []const GlobalInfo,
+        },
+        unknown: void,
+    };
+    var arena: heap.ArenaAllocator = .init(instance.backing);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var thread_ids: ThreadIdSet = .empty;
+    const info: Info = switch (reason) {
+        .heap_uaf => |header| .{ .heap_use_after_free = .{
+            .freed_alloc = .{
+                .thread = thread_ids.get(allocator, header.trace.thread_id) catch null,
+                .size = header.userAllocSize(),
+                .stack_trace = readStackTrace(allocator, header.trace.stack_trace) catch &.{},
+            },
+        } },
+        .heap_overflow => |header| blk: {
+            const user_alloc_addr = @intFromPtr(header.userAlloc().ptr);
+            break :blk .{
+                .heap_buffer_overflow = .{
+                    .closest_alloc = .{
+                        .thread = thread_ids.get(allocator, header.trace.thread_id) catch null,
+                        .size = header.userAllocSize(),
+                        .stack_trace = readStackTrace(allocator, header.trace.stack_trace) catch &.{},
+                    },
+                    .access_description = .fromAccess(addr, n, user_alloc_addr, header.userAllocSize()),
+                },
+            };
+        },
+        inline .stack_uar, .stack_uas, .stack_buf_overflow => |header_ptr, r| blk: {
+            const frame_addr = @intFromPtr(header_ptr);
+            const access_addr = addr - frame_addr;
+            var it: StackSymbolIterator = .init(header_ptr.*);
+            const tag = comptime switch (r) {
+                .stack_uar => "stack_use_after_return",
+                .stack_uas => "stack_use_after_scope",
+                .stack_buf_overflow => "stack_buffer_overflow",
+                else => unreachable,
+            };
+            var symbols = allocator.alloc(StackSymbolInfo, it.len) catch
+                break :blk @unionInit(Info, tag, .{ .access_offset = access_addr, .symbols = &.{} });
+            var i: usize = 0;
+            while (it.next()) |symbol| : (i += 1) {
+                symbols[i] = .{
+                    .name = symbol.name,
+                    .offset = symbol.offset,
+                    .size = symbol.size,
+                    .line = symbol.line,
+                    .access_description = .fromAccess(access_addr, n, symbol.offset, symbol.size),
+                };
+            }
+            break :blk @unionInit(Info, tag, .{
+                .access_offset = access_addr,
+                .symbols = symbols,
+            });
+        },
+        inline .global_overflow, .init_order => |_, r| blk: {
+            const tag = comptime switch (r) {
+                .global_overflow => "global_buffer_overflow",
+                .init_order => "initialization_order_fiasco",
+                else => unreachable,
+            };
+            // Sort all globals
+            std.sort.insertion(AsanGlobal, all_globals.items, addr, struct {
+                fn lt(base: usize, a: AsanGlobal, b: AsanGlobal) bool {
+                    const dist1 = if (a.start >= base) a.start - base else base - (a.start + a.size);
+                    const dist2 = if (b.start >= base) b.start - base else base - (b.start + b.size);
+                    return dist1 < dist2;
+                }
+            }.lt);
+            const globals = allocator.alloc(GlobalInfo, all_globals.items.len) catch
+                break :blk @unionInit(Info, tag, .{ .globals = &.{} });
+            for (all_globals.items, 0..) |global, i| {
+                globals[i] = .{
+                    .name = @ptrCast(mem.span(global.name)),
+                    .access_description = .fromAccess(addr, n, global.start, global.size),
+                };
+            }
+            break :blk @unionInit(Info, tag, .{ .globals = globals });
+        },
+        .unknown => .unknown,
+    };
+    // Capture the current stack trace so we can serialize it to ZON. This is done in favor of
+    // using the default panic stack trace so we can exclude unknown symbols.
+    const addr_buf = allocator.alloc(usize, instance.options.stack_trace_max) catch @as([]usize, &.{});
+    const stack_trace = std.debug.captureCurrentStackTrace(.{ .first_address = ra }, addr_buf);
+    const bad_access = .{
+        .operation = op,
+        .size = n,
+        .thread = thread_ids.get(allocator, std.Thread.getCurrentId()) catch null,
+        .stack_trace = readStackTrace(allocator, stack_trace) catch &.{},
+        .info = info,
+    };
+    const stderr = std.debug.lockStderr(&.{}).terminal();
+    defer std.debug.unlockStderr();
+    stderr.writer.writeAll("AddressSanitizer: error detected\n") catch {};
+    stderr.writer.print("{f}\n", .{std.zon.fmt(bad_access, .{})}) catch {};
+}
+
+const StackTraceEntry = struct {
+    file: []const u8,
+    line: usize,
+};
+fn readStackTrace(allocator: mem.Allocator, trace: StackTrace) ![]StackTraceEntry {
+    const di = try std.debug.getSelfDebugInfo();
+
+    var trace_entries: std.ArrayList(StackTraceEntry) = try .initCapacity(allocator, 10);
+    for (trace.return_addresses) |addr| {
+        var buf: [1]std.debug.Symbol = undefined;
+        var bfa: heap.BufferFirstAllocator = .init(@ptrCast(&buf), instance.backing);
+        const symbol_allocator = bfa.allocator();
+        var symbols = std.ArrayList(std.debug.Symbol).initCapacity(symbol_allocator, 1) catch unreachable;
+        defer symbols.deinit(symbol_allocator);
+
+        di.getSymbols(
+            instance.io,
+            symbol_allocator,
+            allocator,
+            addr,
+            true,
+            &symbols,
+        ) catch |err| switch (err) {
+            error.MissingDebugInfo,
+            error.UnsupportedDebugInfo,
+            error.InvalidDebugInfo,
+            => continue,
+            else => return err,
+        };
+        for (symbols.items) |symbol| {
+            if (symbol.source_location) |*sl| {
+                try trace_entries.append(
+                    allocator,
+                    .{ .file = sl.file_name, .line = sl.line },
+                );
+            }
+        }
+    }
+
+    return try trace_entries.toOwnedSlice(allocator);
+}
+
 // Helper for getting the description of where the access occurred after an overflow
 const AccessDescription = struct {
     offset: usize,
@@ -1542,12 +1773,13 @@ const StackSymbol = struct {
 /// Iterate through stack symbols of a frame.
 const StackSymbolIterator = struct {
     it: mem.SplitIterator(u8, .scalar),
+    len: usize,
 
     pub fn init(header: FakeFrame.Header) StackSymbolIterator {
         var it = mem.splitScalar(u8, mem.span(header.descr), ' ');
         // Skip "number of objects" description
-        _ = it.next().?;
-        return .{ .it = it };
+        const len = std.fmt.parseInt(usize, it.next().?, 10) catch unreachable;
+        return .{ .it = it, .len = len };
     }
 
     pub fn next(self: *StackSymbolIterator) ?StackSymbol {
@@ -2330,7 +2562,7 @@ const linux = struct {
         const start = @as(?[*]AsanGlobal, @ptrCast(@alignCast(maybe_start))) orelse return;
         const end = @as(?[*]AsanGlobal, @ptrCast(@alignCast(maybe_end))) orelse return;
         const size = end - start;
-        const globals = start[0 .. size / @sizeOf(AsanGlobal)];
+        const globals = start[0..size];
         registerAsanGlobals(globals);
         flag.* = 1;
     }
@@ -2342,7 +2574,7 @@ const linux = struct {
         const start = @as(?[*]AsanGlobal, @ptrCast(@alignCast(maybe_start))) orelse return;
         const end = @as(?[*]AsanGlobal, @ptrCast(@alignCast(maybe_end))) orelse return;
         const size = end - start;
-        const globals = start[0 .. size / @sizeOf(AsanGlobal)];
+        const globals = start[0..size];
         unregisterAsanGlobals(globals);
         flag.* = 0;
     }
