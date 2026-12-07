@@ -11,7 +11,8 @@ you can read my series of my blog posts covering AddressSanitizer internals
 
 ## Usage
 
-Zig AddressSanitizer uses Zig 0.17.1. You can test out the library like this:
+Zig AddressSanitizer uses Zig 0.17.1. Here is a quick example you can run on
+your machine to test the library:
 
 ```
 $ git clone https://github.com/dzfrias/zig-asan
@@ -46,13 +47,13 @@ variable:
 | `stack_trace_max`               | 8       | Maximum number of stack frames to print when dumping allocation origins.                                                                                        |
 | `check_initialization_order`    | 1       | Set to check that dynamically initialized globals do not access uninitialized globals. This can incur a slight startup overhead.                                |
 | `strict_init_order`             | 0       | Set to check that dynamically initialized globals cannot use globals from other modules at all. This option automatically implies `check_initialization_order`. |
-| `use_madv_dontdump`             | 1       | Linux only. When aborting a program upon an error, do not include shadow memory into the coredump.                                                              |
-| `serialize_errors`              | 0       | Set to serialize errors in the [ZON](https://ziglang.org/documentation/0.17.1/std/#std.zon) format instead of nicely foramtting them. Useful for testing.       |
+| `use_madv_dontdump`             | 1       | Linux only. When aborting a program upon an error, set to not include [shadow memory](https://dzfrias.dev/blog/asan-zig-0/#shadow-memory) in the coredump.      |
+| `serialize_errors`              | 0       | Set to serialize errors in the [ZON](https://ziglang.org/documentation/0.17.1/std/#std.zon) format instead of nicely formatting them. Useful for testing.       |
 
 ## Performance
 
 Preliminary benchmarking shows similar or better performance than LLVM
-AddressSanitizer, but I have not developed a robust set of benchmarks to do more
+AddressSanitizer, but I have not developed a robust set of benchmarks for a more
 thorough evaluation.
 
 Implementing features is currently taking precedence over performance work.
