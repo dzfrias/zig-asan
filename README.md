@@ -26,6 +26,8 @@ the [`examples/`](/examples) directory.
 
 ## Features
 
+The following kinds of errors can be caught:
+
 - Out-of-bounds accesses to heap, stack, and globals
 - Use-after-free
 - Use-after-return with `ASAN_OPTIONS=detect_stack_use_after_return=1`
@@ -45,6 +47,7 @@ variable:
 | `check_initialization_order`    | 1       | Set to check that dynamically initialized globals do not access uninitialized globals. This can incur a slight startup overhead.                                |
 | `strict_init_order`             | 0       | Set to check that dynamically initialized globals cannot use globals from other modules at all. This option automatically implies `check_initialization_order`. |
 | `use_madv_dontdump`             | 1       | Linux only. When aborting a program upon an error, do not include shadow memory into the coredump.                                                              |
+| `serialize_errors`              | 0       | Set to serialize errors in the [ZON](https://ziglang.org/documentation/0.17.1/std/#std.zon) format instead of nicely foramtting them. Useful for testing.       |
 
 ## Performance
 
