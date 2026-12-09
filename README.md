@@ -44,7 +44,7 @@ variable:
 | ------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `detect_stack_use_after_return` | 1       | Set to enable detection of use-after-return bugs. This can incur a performance cost.                                                                            |
 | `quarantine_size_mb`            | 256     | Maximum size of quarantine before re-using old memory. In certain cases, increasing this value will increase the likelihood of detecting a use-after-free.      |
-| `stack_trace_max`               | 8       | Maximum number of stack frames to print when dumping allocation origins.                                                                                        |
+| `malloc_context_size`           | 32      | Maximum number of stack frames to print when dumping allocation origins.                                                                                        |
 | `check_initialization_order`    | 1       | Set to check that dynamically initialized globals do not access uninitialized globals. This can incur a slight startup overhead.                                |
 | `strict_init_order`             | 0       | Set to check that dynamically initialized globals cannot use globals from other modules at all. This option automatically implies `check_initialization_order`. |
 | `use_madv_dontdump`             | 1       | Linux only. When aborting a program upon an error, set to not include [shadow memory](https://dzfrias.dev/blog/asan-zig-0/#shadow-memory) in the coredump.      |

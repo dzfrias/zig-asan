@@ -30,7 +30,7 @@
 /// Options can be configured via the ASAN_OPTIONS environment variable. So far implemented:
 /// - detect_stack_use_after_return (default true): set to help detect stack UAR bugs
 /// - quarantine_size_mb (default 256): max size of quarantine before allowing memory re-use
-/// - stack_trace_max (default 8): max size of the stack trace for tracking allocation sources
+/// - malloc_context_size (default 32): max size of the stack trace for tracking allocation sources
 /// - check_initialization_order (default true): set to check that dynamically initialized globals are
 ///   initialized in a defined way. Note that LLVM ASan defaults this option to false.
 /// - strict_init_order (default false): set to make sure that dynamically initialized globals cannot
@@ -78,7 +78,7 @@ const Sanitizer = struct {
     pub const Options = struct {
         detect_stack_uar: bool = false,
         quarantine_size: usize = if (builtin.is_test) 1 << 11 else 1 << 28,
-        stack_trace_max: usize = 8,
+        malloc_context_size: usize = 32,
         check_global_init_order: bool = true,
         strict_global_init_order: bool = false,
         serialize_errors: bool = false,
@@ -138,7 +138,7 @@ const Sanitizer = struct {
             return error.OutOfMemory);
         assert(user_alignment.check(@intFromPtr(user_start)));
 
-        const addr_buf = try self.backing.alloc(usize, self.options.stack_trace_max);
+        const addr_buf = try self.backing.alloc(usize, self.options.malloc_context_size);
         const stack_trace = std.debug.captureCurrentStackTrace(.{ .first_address = ra }, addr_buf);
         // NOTE: if this allocation turns out to be expensive, we could store a thin pointer to
         // addr_buf and thread_id instead of a TraceMetadata. We could also try allocating this
@@ -387,7 +387,7 @@ const Sanitizer = struct {
                 assert(alloc.len % 8 == 0);
                 self.setUnpoisoned(alloc);
                 const buf_addrs_ptr: [*]usize = h.trace.stack_trace.return_addresses.ptr;
-                self.backing.free(buf_addrs_ptr[0..self.options.stack_trace_max]);
+                self.backing.free(buf_addrs_ptr[0..self.options.malloc_context_size]);
                 self.backing.destroy(h.trace);
                 self.backing.free(alloc);
             }
@@ -1248,9 +1248,9 @@ fn parseOptions(options_str: [*:0]const u8) error{ BadBoolean, BadInteger, Expec
         } else if (mem.eql(u8, name, "quarantine_size_mb")) {
             const size_mb = std.fmt.parseInt(usize, value, 10) catch return error.BadInteger;
             parsed.quarantine_size = size_mb * 1024 * 1024;
-        } else if (mem.eql(u8, name, "stack_trace_max")) {
+        } else if (mem.eql(u8, name, "malloc_context_size")) {
             const n = std.fmt.parseInt(usize, value, 10) catch return error.BadInteger;
-            parsed.stack_trace_max = n;
+            parsed.malloc_context_size = n;
         } else if (mem.eql(u8, name, "check_initialization_order")) {
             parsed.check_global_init_order = try parseBooleanOption(value);
         } else if (mem.eql(u8, name, "strict_init_order")) {
@@ -1669,7 +1669,7 @@ fn dumpSerializedBadAccess(
     };
     // Capture the current stack trace so we can serialize it to ZON. This is done in favor of
     // using the default panic stack trace so we can exclude unknown symbols.
-    const addr_buf = allocator.alloc(usize, instance.options.stack_trace_max) catch @as([]usize, &.{});
+    const addr_buf = allocator.alloc(usize, instance.options.malloc_context_size) catch @as([]usize, &.{});
     const stack_trace = std.debug.captureCurrentStackTrace(.{ .first_address = ra }, addr_buf);
     const bad_access = .{
         .operation = op,
